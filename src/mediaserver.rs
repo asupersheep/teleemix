@@ -77,14 +77,14 @@ impl MediaServer {
         };
         match self {
             Self::Plex { url, token } => {
-                let identity = plex_get(http, url, token, "/identity", &[]).await
-                    .ok_or("Plex unreachable (GET /identity failed)")?;
+                let identity = plex_try_get(http, url, token, "/identity", &[]).await
+                    .map_err(|e| format!("Plex unreachable: {}", e))?;
                 session.plex_machine = identity["MediaContainer"]["machineIdentifier"]
                     .as_str()
                     .ok_or("Plex /identity returned no machineIdentifier")?
                     .to_string();
-                let sections = plex_get(http, url, token, "/library/sections", &[]).await
-                    .ok_or("Plex GET /library/sections failed")?;
+                let sections = plex_try_get(http, url, token, "/library/sections", &[]).await
+                    .map_err(|e| format!("Plex /library/sections failed: {}", e))?;
                 session.plex_section = sections["MediaContainer"]["Directory"]
                     .as_array()
                     .and_then(|dirs| dirs.iter().find(|d| d["type"] == "artist"))
@@ -332,17 +332,41 @@ fn plex_rating_key(item: &Value) -> Option<String> {
 }
 
 async fn plex_get(http: &Client, base: &str, token: &str, path: &str, extra: &[(&str, &str)]) -> Option<Value> {
+    match plex_try_get(http, base, token, path, extra).await {
+        Ok(v) => Some(v),
+        Err(e) => { log::warn!("[plex] GET {} failed: {}", path, e); None }
+    }
+}
+
+/// Like `plex_get`, but returns a human-readable reason on failure so the
+/// real cause (wrong host, refused, TLS, bad token...) reaches /status and the logs.
+async fn plex_try_get(http: &Client, base: &str, token: &str, path: &str, extra: &[(&str, &str)]) -> Result<Value, String> {
     let mut query: Vec<(&str, &str)> = vec![("X-Plex-Token", token)];
     query.extend_from_slice(extra);
     let resp = http.get(format!("{}{}", base, path))
         .header("Accept", "application/json")
+        .timeout(std::time::Duration::from_secs(15))
         .query(&query)
-        .send().await.ok()?;
-    if !resp.status().is_success() {
-        log::warn!("[plex] GET {} -> {}", path, resp.status());
-        return None;
+        .send().await
+        .map_err(|e| {
+            let (is_connect, is_timeout) = (e.is_connect(), e.is_timeout());
+            let mut msg = format!("{} ({})", e.without_url(), base);
+            if is_connect {
+                msg.push_str(" — connection failed; check PLEX_URL host/port and that Plex is reachable from the bot");
+            } else if is_timeout {
+                msg.push_str(" — timed out");
+            }
+            msg
+        })?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(match status.as_u16() {
+            401 => "401 Unauthorized — PLEX_TOKEN is wrong or expired".to_string(),
+            404 => format!("404 Not Found for {} — PLEX_URL probably isn't a Plex server", path),
+            _ => format!("HTTP {} for {}", status, path),
+        });
     }
-    resp.json().await.ok()
+    resp.json().await.map_err(|e| format!("unexpected response from {}: {}", path, e.without_url()))
 }
 
 /// Plex request where we only care about the status code (refresh/create/delete
