@@ -27,7 +27,7 @@ pub struct ServerSession {
 impl MediaServer {
     pub fn from_env() -> Option<Self> {
         let kind = std::env::var("MEDIA_SERVER").unwrap_or_default().trim().to_lowercase();
-        let var = |k: &str| std::env::var(k).unwrap_or_default().trim().trim_end_matches('/').to_string();
+        let var = |k: &str| std::env::var(k).unwrap_or_default().trim().trim_matches(|c| c == '"' || c == '\'').trim().trim_end_matches('/').to_string();
         match kind.as_str() {
             "" | "none" => None,
             "plex" => {
